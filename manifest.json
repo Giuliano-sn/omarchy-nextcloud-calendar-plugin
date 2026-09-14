@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "giuliano.nextcloud-calendar",
   "name": "Nextcloud Calendar",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "Giuliano",
   "license": "MIT",
   "description": "Shows your next Nextcloud Calendar appointment in the bar, with day, week, and month views",

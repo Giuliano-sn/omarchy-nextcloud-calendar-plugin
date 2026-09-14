@@ -228,6 +228,7 @@ Panel {
     if (/\(6\)|\(7\)|could not resolve|couldn't connect|connection refused/i.test(text))
       return "Could not connect to the server"
     if (/\(28\)/.test(text)) return "Timed out talking to the server"
+    if (/\(63\)/.test(text)) return "The server's response was too large"
     return text !== "" ? text : "Communication with the server failed"
   }
 
@@ -369,7 +370,13 @@ Panel {
   function fetchRangeForCalendar(proc, calendarHref, startDate, endExclusive, onDone) {
     root.ensurePassword(function(ok) {
       if (!ok || root._password === "") { onDone([], "Could not retrieve the password from the keyring. Reconnect in Settings."); return }
-      var req = CalDav.reportEventsRequest(root.serverUrl, calendarHref, root.username, root._password, startDate, endExclusive, Model)
+      var req
+      try {
+        req = CalDav.reportEventsRequest(root.serverUrl, calendarHref, root.username, root._password, startDate, endExclusive, Model)
+      } catch (e) {
+        onDone([], "Refused an untrusted server response")
+        return
+      }
       if (proc.running) proc.running = false
       root.runCurl(proc, req, function(ok2, out, err) {
         if (!ok2) { onDone([], root.friendlyCurlError(err)); return }
@@ -725,7 +732,14 @@ Panel {
         attendees: root.editorAttendees
       })
       var isCreate = root.editorMode === "create"
-      var req = CalDav.putEventRequest(root.serverUrl, root.editorCalendarHref, root.editorHref, root.username, root._password, root.editorUid, ics, isCreate)
+      var req
+      try {
+        req = CalDav.putEventRequest(root.serverUrl, root.editorCalendarHref, root.editorHref, root.username, root._password, root.editorUid, ics, isCreate)
+      } catch (e) {
+        root.editorSaving = false
+        root.editorError = "Refused an untrusted server response"
+        return
+      }
       if (putProc.running) putProc.running = false
       root.runCurl(putProc, req, function(okPut, out, err) {
         root.editorSaving = false
@@ -749,7 +763,14 @@ Panel {
         root.editorError = "Could not retrieve the password from the keyring."
         return
       }
-      var req = CalDav.deleteEventRequest(root.serverUrl, root.editorHref, root.username, root._password)
+      var req
+      try {
+        req = CalDav.deleteEventRequest(root.serverUrl, root.editorHref, root.username, root._password)
+      } catch (e) {
+        root.editorSaving = false
+        root.editorError = "Refused an untrusted server response"
+        return
+      }
       if (deleteProc.running) deleteProc.running = false
       root.runCurl(deleteProc, req, function(okDel, out, err) {
         root.editorSaving = false

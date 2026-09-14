@@ -38,18 +38,54 @@ function extractAllBlocks(xml, tag) {
   return xml.match(re) || []
 }
 
+// Parses scheme/host/port and path out of an absolute URL. Used to check
+// server-returned hrefs against the origin the user actually configured —
+// see assertTrustedHref below.
+function parseUrlParts(url) {
+  var m = /^(https?):\/\/([^\/?#:]+)(?::(\d+))?(\/[^?#]*)?/i.exec(String(url || ""))
+  if (!m) return null
+  var scheme = m[1].toLowerCase()
+  var host = m[2].toLowerCase()
+  var port = m[3] || (scheme === "https" ? "443" : "80")
+  return { origin: scheme + "://" + host + ":" + port, path: m[4] || "/" }
+}
+
+// A CalDAV response (calendar list, event REPORT) can hand back an absolute
+// href instead of a server-relative path. If we blindly joinUrl() that and
+// then attach the user's Basic-auth credential (via curl -K -), a malicious
+// or compromised server can redirect the credential to an attacker-controlled
+// origin. Require the exact configured scheme+host+port, and require the
+// path to still live under this server's own DAV namespace.
+function assertTrustedHref(serverUrl, absoluteUrl) {
+  var expected = parseUrlParts(serverUrl)
+  var actual = parseUrlParts(absoluteUrl)
+  if (!expected || !actual || expected.origin !== actual.origin) {
+    throw new Error("Refusing a CalDAV href from an untrusted origin: " + absoluteUrl)
+  }
+  var prefix = (expected.path.replace(/\/+$/, "") + "/remote.php/dav/").toLowerCase()
+  if (actual.path.toLowerCase().indexOf(prefix) !== 0) {
+    throw new Error("Refusing a CalDAV href outside the expected DAV path: " + absoluteUrl)
+  }
+}
+
 function joinUrl(base, path) {
   var b = String(base || "").replace(/\/+$/, "")
   var p = String(path || "")
-  if (p.indexOf("http://") === 0 || p.indexOf("https://") === 0) return p
+  if (p.indexOf("http://") === 0 || p.indexOf("https://") === 0) {
+    assertTrustedHref(b, p)
+    return p
+  }
   return b + (p.charAt(0) === "/" ? "" : "/") + p
 }
 
-// Adds a scheme if the user typed a bare host, strips trailing slash.
+// Adds a scheme if the user typed a bare host, strips trailing slash. Always
+// forces https — the app password must never go over the wire in cleartext,
+// so an explicit "http://" is upgraded rather than honored.
 function normalizeServerUrl(input) {
   var v = String(input || "").trim().replace(/\/+$/, "")
   if (v === "") return ""
-  if (!/^https?:\/\//i.test(v)) v = "https://" + v
+  v = v.replace(/^http:\/\//i, "https://")
+  if (!/^https:\/\//i.test(v)) v = "https://" + v
   return v
 }
 
@@ -57,16 +93,40 @@ function calendarsHomeUrl(serverUrl, username) {
   return joinUrl(serverUrl, "/remote.php/dav/calendars/" + encodeURIComponent(username) + "/")
 }
 
+// Escapes a value for a double-quoted curl -K config line (curl supports the
+// same backslash escapes there as a C string literal).
+function curlConfigEscape(value) {
+  return String(value === undefined || value === null ? "" : value)
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, "\\\"")
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/\t/g, "\\t")
+}
+
 // curl reads "user = \"user:pass\"" from stdin via -K -, so the credential
 // never appears in argv (and so never in `ps`/`/proc/<pid>/cmdline`).
 function netrcConfigLine(username, password) {
-  var escaped = String(password || "").replace(/\\/g, "\\\\").replace(/"/g, "\\\"")
-  var user = String(username || "").replace(/\\/g, "\\\\").replace(/"/g, "\\\"")
-  return "user = \"" + user + ":" + escaped + "\"\n"
+  return "user = \"" + curlConfigEscape(username) + ":" + curlConfigEscape(password) + "\"\n"
 }
 
+// Same reasoning as netrcConfigLine, but for the request body: event titles,
+// descriptions, and attendees are private and must not show up in argv
+// either, so every request body travels over stdin via this config line
+// instead of "--data-binary <body>" on the command line.
+function dataBinaryConfigLine(body) {
+  return "data-binary = \"" + curlConfigEscape(body) + "\"\n"
+}
+
+// Bounds how much a single response body curl will hand back (and Panel.qml's
+// StdioCollector will buffer). Without this, a malicious/compromised server
+// could stream an unbounded response and exhaust memory; --max-time alone
+// only bounds wall-clock time, not size. curl enforces this during transfer
+// and fails closed (exit 63) once the cap is exceeded.
+var MAX_RESPONSE_BYTES = 20 * 1024 * 1024
+
 function baseCurlArgs() {
-  return ["curl", "-fsS", "--max-time", "12", "-K", "-"]
+  return ["curl", "-fsS", "--max-time", "12", "--max-filesize", String(MAX_RESPONSE_BYTES), "-K", "-"]
 }
 
 function propfindCalendarsRequest(serverUrl, username, password) {
@@ -79,10 +139,10 @@ function propfindCalendarsRequest(serverUrl, username, password) {
     "-X", "PROPFIND",
     "--header", "Depth: 1",
     "--header", "Content-Type: application/xml; charset=utf-8",
-    "--data-binary", body,
     url
   ])
-  return { argv: argv, stdin: netrcConfigLine(username, password), url: url }
+  var stdin = netrcConfigLine(username, password) + dataBinaryConfigLine(body)
+  return { argv: argv, stdin: stdin, url: url }
 }
 
 function parseCalendarList(xmlText, homeUrl) {
@@ -123,10 +183,10 @@ function reportEventsRequest(serverUrl, calendarHref, username, password, startD
     "-X", "REPORT",
     "--header", "Depth: 1",
     "--header", "Content-Type: application/xml; charset=utf-8",
-    "--data-binary", body,
     url
   ])
-  return { argv: argv, stdin: netrcConfigLine(username, password), url: url }
+  var stdin = netrcConfigLine(username, password) + dataBinaryConfigLine(body)
+  return { argv: argv, stdin: stdin, url: url }
 }
 
 function parseEventsFromReport(xmlText) {
@@ -158,8 +218,9 @@ function putEventRequest(serverUrl, calendarHref, existingHref, username, passwo
     "--header", "Content-Type: text/calendar; charset=utf-8"
   ])
   if (isCreate) argv = argv.concat(["--header", "If-None-Match: *"])
-  argv = argv.concat(["--data-binary", icsBody, url])
-  return { argv: argv, stdin: netrcConfigLine(username, password), url: url }
+  argv = argv.concat([url])
+  var stdin = netrcConfigLine(username, password) + dataBinaryConfigLine(icsBody)
+  return { argv: argv, stdin: stdin, url: url }
 }
 
 function deleteEventRequest(serverUrl, hrefOrPath, username, password) {
